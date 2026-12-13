@@ -398,7 +398,12 @@ setInterval(refresh, 3000);
 """
 
 
-def build_stats(ctx) -> dict:
+# Cap for a status snapshot carried on the control channel. Stays comfortably
+# under protocol.MAX_CONTROL_PAYLOAD (64 KiB) so the frame is always readable.
+_STATUS_PAYLOAD_MAX = 60 * 1024
+
+
+def build_stats(ctx, exclude_session=None) -> dict:
     now = time.time()
     # Advertise the scheme actually in effect (a local HTTPS listener or a
     # trusted upstream terminator), not merely the config flag. FakeContexts
@@ -407,6 +412,11 @@ def build_stats(ctx) -> dict:
     clients = []
     for cid, sessions in list(ctx.clients.items()):
         for session in sessions:
+            # Read-only status queries open their own short-lived control
+            # connection; they are not tunnel clients and must never show up
+            # as one (in the dashboard or in a status snapshot).
+            if session is exclude_session or getattr(session, "status_only", False):
+                continue
             tunnels = []
             for tid, t in list(session.tunnels.items()):
                 if t.type == "http":
@@ -463,6 +473,43 @@ def build_stats(ctx) -> dict:
         "process": proc_stats,
         "server_time": now,
     }
+
+
+def build_status_payload(ctx, exclude_session=None, include_logs: bool = True) -> bytes:
+    """Encode a dashboard-equivalent status snapshot for a control frame.
+
+    The client's ``status`` command receives exactly this payload, so it shows
+    the same clients/tunnels/counters the dashboard does. ``include_logs=False``
+    drops the recent-log tail, which keeps a frequently polled snapshot small.
+    The payload is bounded to fit a single control frame: if it is still too
+    large, the least essential fields are dropped first and reported via a
+    ``truncated`` list rather than emitting an unreadable (over-limit) frame.
+    """
+    stats = build_stats(ctx, exclude_session=exclude_session)
+    if not include_logs:
+        # Explicitly requested omission (polling mode) -- not truncation.
+        stats["recent_logs"] = []
+    truncated = []
+    data = json.dumps(stats).encode()
+    if len(data) > _STATUS_PAYLOAD_MAX and include_logs:
+        stats["recent_logs"] = []
+        truncated.append("recent_logs")
+        data = json.dumps(stats).encode()
+    if len(data) > _STATUS_PAYLOAD_MAX:
+        stats["process"] = {}
+        truncated.append("process")
+        data = json.dumps(stats).encode()
+    if truncated:
+        stats["truncated"] = truncated
+        data = json.dumps(stats).encode()
+    if len(data) > _STATUS_PAYLOAD_MAX:
+        # Pathological (thousands of tunnels): report compactly instead of
+        # sending a frame the peer would reject as oversized.
+        return json.dumps({
+            "error": "status_too_large",
+            "server_time": stats.get("server_time"),
+        }).encode()
+    return data
 
 
 def build_response(ctx, path: str, method: str = "GET", headers: dict | None = None,

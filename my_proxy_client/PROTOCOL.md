@@ -57,6 +57,8 @@ Rules:
 | 0x0D | ERROR | either | JSON `{error}` |
 | 0x0E | UDP_DATAGRAM | either | one complete datagram |
 | 0x0F | STREAM_EOF | either | empty — half-close (capability-gated) |
+| 0x10 | STATUS_REQUEST | client → server | empty, or JSON `{include_logs: false}` |
+| 0x11 | STATUS_RESPONSE | server → client | JSON status snapshot (≤ 64 KiB) |
 
 `STREAM_EOF` is an optional extension. `UDP_DATAGRAM` is the UDP data type.
 For compatibility with older implementations, a UDP peer may also receive
@@ -275,6 +277,25 @@ An empty payload is a valid (zero-length) datagram. The maximum payload is
 65507 bytes. UDP frames do not consume TCP stream credit. A stream maps one
 public peer to one local datagram endpoint; an idle peer is expired after the
 configured `UDP_IDLE_TIMEOUT`, and the number of peers per tunnel is capped.
+
+## Status query (read-only)
+
+`STATUS_REQUEST` on the control stream asks the server for the same
+clients/tunnels/counters snapshot its dashboard serves. It is authenticated by
+the preceding HELLO (the shared secret), so no dashboard password is involved.
+The requesting connection is excluded from the snapshot; it registers no tunnel
+and is closed as soon as the reply is read.
+
+The request payload is empty, or JSON `{ "include_logs": false }` to omit the
+recent-log tail for small/frequent polling. The response is a JSON object with
+`uptime_seconds`, `clients`, `recent_logs`, `process` and `server_time`. Each
+client carries `client_id`, `connected_since`, `connected_for`, aggregate
+`bytes_in`/`bytes_out`, `active_streams`, and its `tunnels`; each tunnel carries
+`tunnel_id`, `type`, `mode`, `public_address`, `connections`, `bytes_in` and
+`bytes_out`.
+
+A persistent connection may send `STATUS_REQUEST` repeatedly (the `linkpulse
+status --watch` mode does this) and must answer any interleaved PING frames.
 
 ## Heartbeat and inactivity
 

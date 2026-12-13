@@ -125,6 +125,17 @@ linkpulse clients clear [-f]
 `MANAGED ID` (a detached run with no explicit client id uses the same generated
 value for both). `info`/`delete` accept either value or an unambiguous prefix.
 
+`linkpulse status` shows every tunnel connected to the server (all clients)
+using the shared secret — the same clients/tunnels/counters the server dashboard
+shows. `--json` prints that snapshot as JSON, and watch/JSONL modes reuse one
+connection for cheap polling:
+
+```bash
+linkpulse status
+linkpulse status --json
+linkpulse status --watch --interval 0.5 --no-logs   # one JSON object per line
+```
+
 The local client dashboard runs at `http://127.0.0.1:4040` (read-only, no auth;
 bind it to loopback unless you trust the network).
 

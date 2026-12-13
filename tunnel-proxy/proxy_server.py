@@ -308,6 +308,9 @@ class ClientSession:
         self.max_streams = int(limits.get("max_streams_per_client", 256))
         self.stream_write_timeout = float(limits.get("stream_write_timeout", 30))
         self.control_write_timeout = CONTROL_WRITE_TIMEOUT
+        # Set when a session is only used to answer a read-only STATUS_REQUEST:
+        # such a session holds no tunnels and must not be listed as a client.
+        self.status_only = False
         self._cleaned = False
         self._cleanup_lock = asyncio.Lock()
 
@@ -1668,6 +1671,8 @@ async def handle_tunnel_open(session: ClientSession, frame, ctx: ServerContext):
                                   json.dumps({"error": "malformed TUNNEL_OPEN_REQUEST"}).encode())
         return
 
+    # Opening a tunnel makes this a serving session, never a hidden status one.
+    session.status_only = False
     tunnel_id = req.get("tunnel_id")
     if not isinstance(tunnel_id, str) or not tunnel_id or len(tunnel_id) > 128:
         tunnel_id = secrets.token_hex(8)
@@ -1910,6 +1915,35 @@ async def close_tunnel(session: ClientSession, tunnel_id: str, ctx: ServerContex
     ctx.log_event(f"Tunnel {tunnel_id[:8]} closed" + (f" ({reason})" if reason else ""))
 
 
+async def handle_status_request(session: ClientSession, frame, ctx: ServerContext):
+    """Answer a read-only status query with the dashboard's client/tunnel view.
+
+    Runs over the already-authenticated control connection, so it needs no
+    separate credential. The requesting session is excluded from the snapshot
+    (it holds no tunnels and merely asked the question). A persistent polling
+    client may send this repeatedly on one connection; an optional JSON body
+    ``{"include_logs": false}`` keeps those snapshots small.
+    """
+    # Only a session that holds no tunnels is a pure status query. Never let
+    # a request hide an active tunnel-serving session from the dashboard.
+    if not session.tunnels:
+        session.status_only = True
+    include_logs = True
+    if frame.payload:
+        try:
+            req = json.loads(frame.payload.decode())
+            if isinstance(req, dict) and req.get("include_logs") is False:
+                include_logs = False
+        except (ValueError, UnicodeDecodeError):
+            pass
+    payload = dashboard_mod.build_status_payload(
+        ctx, exclude_session=session, include_logs=include_logs)
+    try:
+        await session.send_frame(FrameType.STATUS_RESPONSE, CONTROL_STREAM_ID, payload)
+    except Exception:
+        pass
+
+
 async def handle_tunnel_close(session: ClientSession, frame, ctx: ServerContext):
     try:
         req = json.loads(frame.payload.decode())
@@ -2056,6 +2090,10 @@ async def client_loop(session: ClientSession, ctx: ServerContext):
             if frame.stream_id != CONTROL_STREAM_ID:
                 raise ProtocolError("TUNNEL_CLOSE must use stream 0")
             await handle_tunnel_close(session, frame, ctx)
+        elif frame.type == FrameType.STATUS_REQUEST:
+            if frame.stream_id != CONTROL_STREAM_ID:
+                raise ProtocolError("STATUS_REQUEST must use stream 0")
+            await handle_status_request(session, frame, ctx)
         elif frame.type == FrameType.STREAM_DATA:
             if frame.stream_id == CONTROL_STREAM_ID:
                 raise ProtocolError("STREAM_DATA on the control stream")

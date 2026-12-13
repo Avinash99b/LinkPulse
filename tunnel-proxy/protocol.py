@@ -139,6 +139,10 @@ class FrameType(enum.IntEnum):
     # --- misc ---------------------------------------------------------------
     ERROR = 0x0D                  # either direction: generic error report
 
+    # --- status query (read-only control-channel view) ----------------------
+    STATUS_REQUEST = 0x10         # client -> server: ask for a status snapshot
+    STATUS_RESPONSE = 0x11        # server -> client: JSON status snapshot
+
 
 class ProtocolError(Exception):
     """Raised when a peer violates the framing protocol."""
@@ -277,6 +281,8 @@ _CONTROL_PAYLOAD_TYPES = frozenset({
     FrameType.TUNNEL_CLOSE,
     FrameType.STREAM_OPEN,
     FrameType.ERROR,
+    FrameType.STATUS_REQUEST,
+    FrameType.STATUS_RESPONSE,
 })
 
 

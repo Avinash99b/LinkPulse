@@ -142,6 +142,8 @@ class FrameType(enum.IntEnum):
     STREAM_EOF = 0x0F
     UDP_DATAGRAM = 0x0E
     ERROR = 0x0D
+    STATUS_REQUEST = 0x10
+    STATUS_RESPONSE = 0x11
 
 
 class ProtocolError(Exception):
@@ -266,6 +268,8 @@ _CONTROL_PAYLOAD_TYPES = frozenset({
     FrameType.TUNNEL_CLOSE,
     FrameType.STREAM_OPEN,
     FrameType.ERROR,
+    FrameType.STATUS_REQUEST,
+    FrameType.STATUS_RESPONSE,
 })
 
 
@@ -2884,6 +2888,18 @@ def _format_uptime(seconds: Optional[float]) -> str:
     return " ".join(parts[:2]) if parts else "0s"
 
 
+def _format_bytes(n: Optional[float]) -> str:
+    if not n:
+        return "0 B"
+    units = ("B", "KB", "MB", "GB", "TB")
+    value = float(n)
+    i = 0
+    while value >= 1024 and i < len(units) - 1:
+        value /= 1024
+        i += 1
+    return f"{value:.1f} {units[i]}" if i else f"{int(value)} {units[i]}"
+
+
 def _read_client_state(state_file: Path) -> dict:
     try:
         data = json.loads(state_file.read_text(encoding="utf-8"))
@@ -3171,6 +3187,348 @@ def _cli_clients_clear(force: bool = False) -> None:
     if skipped:
         parts.append(f"{skipped} connected client(s) skipped")
     print(" | ".join(parts) + ".")
+
+
+# =============================================================================
+# `status` -- server-wide view of every connected tunnel
+# =============================================================================
+
+def _load_machine_client_id(state_file: Optional[Path]) -> bytes:
+    """Reuse the persisted machine identity for a read-only status query.
+
+    Sending the existing client_id (instead of letting the server mint a fresh
+    one) keeps a status query from creating a new client record on every run.
+    Falls back to the all-zero id ("assign one") when no state file exists."""
+    if not state_file:
+        return NULL_CLIENT_ID
+    cid = _read_state_raw(Path(state_file)).get("client_id")
+    if isinstance(cid, str):
+        try:
+            return bytes.fromhex(_validate_client_id(cid))
+        except (ConfigError, ValueError):
+            return NULL_CLIENT_ID
+    return NULL_CLIENT_ID
+
+
+class _StatusConnection:
+    """A persistent, authenticated control connection for status queries.
+
+    One HELLO is paid for the life of the process, so a fast poll loop (say
+    every 0.5 s) never re-handshakes. It also answers server heartbeats and
+    skips interleaved PING/PONG frames, so a long-lived poll stays in sync with
+    the control stream.
+    """
+
+    def __init__(self, reader: asyncio.StreamReader,
+                 writer: asyncio.StreamWriter, timeout: float):
+        self.reader = reader
+        self.writer = writer
+        self.timeout = timeout
+        # Learned from HELLO_OK; drives the background keepalive cadence.
+        self.heartbeat_interval = 20.0
+        # Frames from the poll loop and the keepalive task share one writer.
+        self._write_lock = asyncio.Lock()
+        self._keepalive_task: Optional[asyncio.Task] = None
+
+    @classmethod
+    async def open(cls, host: str, port: int, secret: str, *,
+                   client_id: bytes = NULL_CLIENT_ID,
+                   tls: bool = False, ca_cert: Optional[str] = None,
+                   timeout: float = 10.0) -> "_StatusConnection":
+        kwargs = {}
+        if tls:
+            ctx_ssl = ssl.create_default_context(cafile=ca_cert or None)
+            ctx_ssl.check_hostname = True
+            ctx_ssl.verify_mode = ssl.CERT_REQUIRED
+            kwargs["ssl"] = ctx_ssl
+            kwargs["server_hostname"] = host
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, **kwargs), timeout=timeout)
+        conn = cls(reader, writer, timeout)
+        try:
+            await conn._hello(secret, client_id)
+        except BaseException:
+            await conn.close()
+            raise
+        return conn
+
+    async def _send(self, ftype: int, payload: bytes = b"") -> None:
+        """Write one complete frame; serialised so PINGs and requests cannot
+        interleave on the shared writer."""
+        async with self._write_lock:
+            self.writer.write(encode_frame(ftype, CONTROL_STREAM_ID, payload))
+            await self.writer.drain()
+
+    async def _hello(self, secret: str, client_id: bytes) -> None:
+        await self._send(FrameType.HELLO, build_hello_payload(secret, client_id))
+        while True:
+            frame = await asyncio.wait_for(read_frame(self.reader), timeout=self.timeout)
+            if frame.type == FrameType.PING:
+                await self._pong()
+                continue
+            if frame.type == FrameType.PONG:
+                continue
+            break
+        if frame.type == FrameType.HELLO_FAIL:
+            raise AuthError(self._reason(frame, "unknown reason"))
+        if frame.type == FrameType.ERROR:
+            # The real server reports capacity exhaustion with ERROR, not
+            # HELLO_FAIL, so this is retryable (not a bad token).
+            raise ConnectionError(self._reason(frame, "server error"))
+        if frame.type != FrameType.HELLO_OK:
+            raise ProtocolError(f"expected HELLO_OK, got frame type {frame.type}")
+        try:
+            info = json.loads(frame.payload.decode())
+            hb = float(info.get("heartbeat_interval", 20)) if isinstance(info, dict) else 20.0
+            if math.isfinite(hb) and hb > 0:
+                self.heartbeat_interval = hb
+        except (ValueError, TypeError, UnicodeDecodeError):
+            pass
+
+    def start_keepalive(self) -> None:
+        """Keep an idle watch session alive regardless of the poll interval.
+
+        The server drops a session whose last-seen gap exceeds its heartbeat
+        timeout; without this, a `--watch --interval` longer than that timeout
+        would force a reconnect every cycle. The cadence is derived from the
+        server's advertised heartbeat interval.
+        """
+        if self._keepalive_task is not None and not self._keepalive_task.done():
+            return
+        interval = max(1.0, min(self.heartbeat_interval / 2.0, 20.0))
+        self._keepalive_task = asyncio.ensure_future(self._keepalive_loop(interval))
+
+    async def _keepalive_loop(self, interval: float) -> None:
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                await self._send(FrameType.PING)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # A dead connection is reported by the next request; stop pinging.
+            return
+
+    async def request(self, *, include_logs: bool = True) -> dict:
+        """Send one STATUS_REQUEST and return the JSON snapshot."""
+        payload = b""
+        if not include_logs:
+            payload = json.dumps({"include_logs": False}).encode()
+        await self._send(FrameType.STATUS_REQUEST, payload)
+        while True:
+            frame = await asyncio.wait_for(read_frame(self.reader), timeout=self.timeout)
+            if frame.type == FrameType.PING:
+                await self._pong()
+                continue
+            if frame.type == FrameType.PONG:
+                continue
+            if frame.type == FrameType.STATUS_RESPONSE:
+                try:
+                    stats = json.loads(frame.payload.decode())
+                except (ValueError, UnicodeDecodeError) as e:
+                    raise ProtocolError(f"malformed STATUS_RESPONSE: {e}") from e
+                if not isinstance(stats, dict):
+                    raise ProtocolError("STATUS_RESPONSE payload is not a JSON object")
+                return stats
+            if frame.type == FrameType.ERROR:
+                raise ConnectionError(self._reason(frame, "server error"))
+            raise ProtocolError(
+                f"unexpected frame type {frame.type} during status query")
+
+    async def _pong(self) -> None:
+        try:
+            await self._send(FrameType.PONG)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _reason(frame, default: str) -> str:
+        try:
+            info = json.loads(frame.payload.decode())
+            if isinstance(info, dict):
+                return str(info.get("error") or default)
+        except (ValueError, UnicodeDecodeError):
+            pass
+        return default
+
+    async def close(self) -> None:
+        task = self._keepalive_task
+        self._keepalive_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        try:
+            self.writer.close()
+        except Exception:
+            pass
+        try:
+            await self.writer.wait_closed()
+        except Exception:
+            pass
+
+
+def _print_server_status(stats: dict, server: str) -> None:
+    clients = stats.get("clients")
+    if not isinstance(clients, list):
+        clients = []
+    rows = []
+    total_streams = 0
+    bytes_in = 0
+    bytes_out = 0
+    for client in clients:
+        if not isinstance(client, dict):
+            continue
+        cid = str(client.get("client_id") or "-")
+        total_streams += int(client.get("active_streams") or 0)
+        bytes_in += int(client.get("bytes_in") or 0)
+        bytes_out += int(client.get("bytes_out") or 0)
+        tunnels = client.get("tunnels")
+        if not isinstance(tunnels, list):
+            tunnels = []
+        for tunnel in tunnels:
+            if not isinstance(tunnel, dict):
+                continue
+            rows.append((
+                cid[:12],
+                str(tunnel.get("tunnel_id") or "-")[:8],
+                str(tunnel.get("type") or "-"),
+                str(tunnel.get("mode") or "handoff"),
+                str(tunnel.get("public_address") or "-"),
+                str(tunnel.get("connections") or 0),
+                _format_bytes(tunnel.get("bytes_in")),
+                _format_bytes(tunnel.get("bytes_out")),
+            ))
+
+    print(f"Server:   {server}")
+    print(f"Uptime:   {_format_uptime(stats.get('uptime_seconds'))}")
+    print(f"Clients:  {len(clients)}  Tunnels: {len(rows)}  Active streams: {total_streams}")
+    print(f"Traffic:  {_format_bytes(bytes_in)} in / {_format_bytes(bytes_out)} out")
+    truncated = stats.get("truncated")
+    if isinstance(truncated, list) and truncated:
+        print(f"Note:     omitted to fit one frame: {', '.join(str(t) for t in truncated)}")
+    print()
+    if not rows:
+        print("No tunnels connected.")
+        return
+
+    headers = ("CLIENT", "TUNNEL", "TYPE", "MODE", "PUBLIC ADDRESS", "CONN", "IN", "OUT")
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, value in enumerate(row):
+            widths[i] = max(widths[i], len(str(value)))
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    for row in rows:
+        print(fmt.format(*row))
+
+
+def _emit_status(stats: dict, server: str, *, json_mode: bool,
+                 watch: bool = False) -> None:
+    """Print one status snapshot (pretty JSON once, or JSONL in watch mode)."""
+    if "error" in stats:
+        if watch:
+            print(f"Warning: server could not build a status snapshot: {stats['error']}",
+                  file=sys.stderr)
+            return
+        print(f"Error: server could not build a status snapshot: {stats['error']}",
+              file=sys.stderr)
+        sys.exit(1)
+    if json_mode:
+        if watch:
+            # One compact object per line: easy for a monitor to tail/parse.
+            print(json.dumps(stats, separators=(",", ":")), flush=True)
+        else:
+            print(json.dumps(stats, indent=2))
+        return
+    if watch and sys.stdout.isatty():
+        # Redraw in place for a human watching the terminal.
+        sys.stdout.write("\033[2J\033[H")
+    _print_server_status(stats, server)
+    if watch:
+        sys.stdout.flush()
+
+
+def _report_status_error(exc: Exception, server: str) -> None:
+    if isinstance(exc, AuthError):
+        print(f"Authentication failed: {exc} -- check --token.", file=sys.stderr)
+    elif isinstance(exc, ProtocolError):
+        print(f"Error: unexpected server response: {exc}", file=sys.stderr)
+    else:
+        print(f"Error: could not reach server {server}: {exc}", file=sys.stderr)
+
+
+async def _cli_status(args: argparse.Namespace) -> None:
+    try:
+        host, port = _parse_host_port(args.server)
+    except ConfigError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    state_file = Path(args.state_file) if getattr(args, "state_file", None) else DEFAULT_STATE_FILE
+    client_id = _load_machine_client_id(state_file)
+    tls = bool(getattr(args, "tls", False))
+    ca_cert = getattr(args, "ca_cert", None)
+    include_logs = not getattr(args, "no_logs", False)
+    json_mode = bool(getattr(args, "json", False))
+    watch = bool(getattr(args, "watch", False))
+    interval = float(getattr(args, "interval", 1.0) or 1.0)
+    if interval <= 0:
+        print("Error: --interval must be greater than 0.", file=sys.stderr)
+        sys.exit(1)
+
+    async def _open() -> "_StatusConnection":
+        return await _StatusConnection.open(
+            host, port, args.token, client_id=client_id,
+            tls=tls, ca_cert=ca_cert)
+
+    if not watch:
+        conn = None
+        try:
+            conn = await _open()
+            stats = await conn.request(include_logs=include_logs)
+        except (AuthError, ConnectionError, OSError, asyncio.TimeoutError,
+                ProtocolError, asyncio.IncompleteReadError) as e:
+            _report_status_error(e, args.server)
+            sys.exit(1)
+        finally:
+            if conn is not None:
+                await conn.close()
+        _emit_status(stats, args.server, json_mode=json_mode)
+        return
+
+    # Watch mode: one long-lived connection, reconnecting on transient
+    # failures so a fast poll (e.g. --interval 0.5) stays cheap and robust.
+    conn: Optional[_StatusConnection] = None
+    last_error: Optional[str] = None
+    try:
+        while True:
+            try:
+                if conn is None:
+                    conn = await _open()
+                    # Keep the session alive even if --interval is long.
+                    conn.start_keepalive()
+                stats = await conn.request(include_logs=include_logs)
+                last_error = None
+                _emit_status(stats, args.server, json_mode=json_mode, watch=True)
+            except AuthError as e:
+                # A wrong token cannot be fixed by retrying.
+                _report_status_error(e, args.server)
+                sys.exit(1)
+            except (ConnectionError, OSError, asyncio.TimeoutError,
+                    ProtocolError, asyncio.IncompleteReadError) as e:
+                if conn is not None:
+                    await conn.close()
+                    conn = None
+                message = f"{type(e).__name__}: {e}"
+                if message != last_error:
+                    # Report a change of failure once, not on every retry.
+                    print(f"Warning: status poll failed for {args.server} ({message}); "
+                          f"retrying every {interval:g}s", file=sys.stderr)
+                    last_error = message
+            await asyncio.sleep(interval)
+    finally:
+        if conn is not None:
+            await conn.close()
 
 
 def _child_command_prefix() -> list:
@@ -3562,6 +3920,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
   linkpulse clients delete <client-id>              Stop and remove a client
   linkpulse clients clear                           Remove all idle clients
   linkpulse clients clear -f                        Stop and remove ALL clients
+  linkpulse status                                  Show every tunnel connected to the server
+  linkpulse status --json                           Same, as dashboard JSON
+  linkpulse status --watch --interval 0.5           Poll twice a second on one connection
   linkpulse authtoken <secret>                      Save authentication token
   linkpulse server proxy.example.com:9000           Save server address
 
@@ -3592,6 +3953,17 @@ to the server; it retries every 5 seconds until stopped.
 
     server_p = sub.add_parser("server", parents=[common], help="save proxy server address to config file")
     server_p.add_argument("address", help="proxy server address (host:port)")
+
+    status_p = sub.add_parser("status", parents=[common],
+                              help="show every tunnel connected to the LinkPulse server")
+    status_p.add_argument("--json", action="store_true",
+                          help="print the full server status as JSON (pretty; JSONL with --watch)")
+    status_p.add_argument("--watch", action="store_true",
+                          help="keep polling on one connection and print each snapshot")
+    status_p.add_argument("--interval", type=float, default=1.0, metavar="SECONDS",
+                          help="seconds between --watch polls (default: 1.0, e.g. 0.5)")
+    status_p.add_argument("--no-logs", action="store_true",
+                          help="omit recent server logs from the snapshot (smaller/faster polls)")
 
     clients_p = sub.add_parser("clients", aliases=["client"], help="manage LinkPulse client instances")
     clients_sub = clients_p.add_subparsers(dest="clients_command", required=True)
@@ -3956,6 +4328,20 @@ async def _async_main(args: argparse.Namespace):
             _cli_clients_delete(args.client_id)
         elif cmd in ("clear", "prune"):
             _cli_clients_clear(force=getattr(args, "force", False))
+        return
+
+    # Handle server-wide status command (read-only; no tunnel is opened)
+    if args.command == "status":
+        try:
+            _resolve_runtime_config(args, {})
+        except ConfigError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        if not args.token:
+            print("Error: No shared secret provided. Pass --token, set MY_PROXY_TOKEN, "
+                  "or run 'linkpulse authtoken <token>'.", file=sys.stderr)
+            sys.exit(1)
+        await _cli_status(args)
         return
 
     # Handle authtoken command

@@ -53,6 +53,9 @@ Dashboard: http://127.0.0.1:4040
   automatic fallback to abortive `STREAM_CLOSE` for older servers.
 - Detached mode plus `clients list|info|delete|clear`, with PID start-time
   verification that fails closed where it cannot verify.
+- Server-wide `status` command: every connected tunnel (and the dashboard's
+  counters) as a table or JSON, with a connection-reusing `--watch` mode for
+  fast polling (`--interval 0.5`, optional `--no-logs`).
 - Local read-only dashboard at `127.0.0.1:4040`.
 
 ## Identity and state
@@ -86,6 +89,10 @@ second process.
 | `--no-dashboard` | — | off |
 | `--state-file` | — | `~/.my_proxy/state.json` |
 | `--log-level` | — | `INFO` |
+
+Commands: `http`, `tcp`, `udp`, `start`, `status`, `authtoken`, `server`, and
+`clients list|info|delete|clear`. `status` takes `--json`, `--watch`,
+`--interval SECONDS` and `--no-logs`.
 
 Precedence: explicit CLI > environment > config file > saved token/server >
 defaults.

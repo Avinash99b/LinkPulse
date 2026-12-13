@@ -33,6 +33,7 @@ my_proxy udp  <port|host:port> [--remote-port PORT] [options]
 my_proxy start <config.json> [options]
 my_proxy authtoken <secret>
 my_proxy server <host:port>
+my_proxy status [--json] [--watch] [--interval SECONDS] [--no-logs]
 my_proxy clients list|info|delete|clear
 ```
 
@@ -110,6 +111,34 @@ linkpulse clients clear -f       # stop and remove all
   refuse to manage the process.
 - `delete` sends `SIGTERM`, waits up to 3 s, then `SIGKILL`.
 - Aliases: `client`, `ls`, `show`/`status`, `stop`/`rm`/`kill`, `prune`.
+
+### Server-wide status
+
+`linkpulse status` shows every tunnel currently connected to the server (all
+clients), using the same shared secret and control port as a tunnel. It opens a
+read-only control connection, asks for the server dashboard's
+clients/tunnels/counters snapshot, prints it, and disconnects. It registers no
+tunnel, so it never affects what is being served.
+
+```bash
+linkpulse status                          # summary + one row per tunnel
+linkpulse status --json                   # full dashboard snapshot as JSON
+linkpulse status --watch --interval 0.5   # poll twice a second, redraw
+linkpulse status --json --watch --interval 0.5 --no-logs   # JSONL stream
+```
+
+- `--json` prints the dashboard snapshot (`uptime_seconds`, `clients`, per-tunnel
+  `public_address`/`connections`/byte counters, recent logs). With `--watch` it
+  prints one compact JSON object per line (JSONL).
+- `--watch` reuses a single authenticated connection, so fast polling does not
+  pay for a new handshake, server session, or short-lived connection per
+  request. It answers heartbeats, sends periodic keepalive pings (so an interval
+  longer than the server heartbeat timeout does not force a reconnect), and
+  reconnects automatically on a transient failure.
+- `--interval SECONDS` sets the `--watch` period (default `1.0`; `0.5` is fine).
+- `--no-logs` omits the recent-log tail, keeping polled snapshots small.
+- The query reuses the machine `client_id` when one is saved, and the server
+  never lists the query itself as a connected client.
 
 ## Multi-tunnel config
 
